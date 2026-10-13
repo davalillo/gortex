@@ -26,10 +26,10 @@ import (
 	"github.com/zzet/gortex/internal/platform"
 )
 
-// OpenBackend constructs the graph.Store the server will run against. The
-// pure-Go modernc.org/sqlite store is the only implementation: an empty
-// name selects it, and it lives at the resolved path (an empty path means
-// ~/.gortex/store/store.sqlite).
+// OpenBackend constructs the graph.Store the server will run against. An
+// empty name selects the pure-Go modernc.org/sqlite store, which lives at the
+// resolved path (an empty path means ~/.gortex/store/store.sqlite); "memory"
+// selects the Tier-3 memory-resident store at that same path.
 //
 // Returns the store, a cleanup func the caller must defer (it closes the
 // handle on disk), and any open error.
@@ -51,12 +51,24 @@ func openBackendWithUpgradeOption(name, path string, logger *zap.Logger, allowRe
 		return nil, nil, err
 	}
 	if logger != nil {
-		logger.Info("opening sqlite backend", zap.String("path", resolved))
+		logger.Info("opening backend", zap.String("backend", name), zap.String("path", resolved))
 	}
-	if upgradeOption == nil {
-		return openSqliteBackend(resolved, allowRebuild, observers...)
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "memory", "mem", "in-memory":
+		memStore, memClose, memErr := openMemoryBackend(resolved, logger)
+		if memErr != nil {
+			return nil, nil, memErr
+		}
+		// openMemoryBackend reports a cleanup that cannot fail: a snapshot
+		// dump that breaks is logged and the journal is retained, so the
+		// caller has nothing to act on. Adapt it to this signature.
+		return memStore, func() error { memClose(); return nil }, nil
+	default:
+		if upgradeOption == nil {
+			return openSqliteBackend(resolved, allowRebuild, observers...)
+		}
+		return openSqliteBackendWithUpgradeOption(resolved, allowRebuild, upgradeOption, observers...)
 	}
-	return openSqliteBackendWithUpgradeOption(resolved, allowRebuild, upgradeOption, observers...)
 }
 
 // checkBackend validates a requested backend name. It is split out of
@@ -67,13 +79,15 @@ func checkBackend(name string) error {
 	case "", "sqlite", "sqlite3":
 		return nil
 	case "memory", "mem", "in-memory":
-		// Substituting sqlite here would write a caller who asked for a
-		// throwaway store into the shared database on disk. Name the
-		// replacement and let the caller choose the path instead.
-		return errors.New("the in-memory backend is retired; use --backend sqlite --backend-path <path> " +
-			"(a throwaway path gives the old ephemeral behaviour)")
+		// Re-introduced as the Tier-3 memory-resident backend
+		// (odd/tasks/tier3-memory-store.md, issue davalillo/gortex#19):
+		// graph state in RAM, mutations journaled, sqlite snapshot on close.
+		// NOT the pre-18ca30f9 ephemeral scratch store — this one is durable
+		// through the journal and shares the standard store path under the
+		// same cross-process flock.
+		return nil
 	default:
-		return fmt.Errorf("unknown backend %q (expected: sqlite)", name)
+		return fmt.Errorf("unknown backend %q (expected: sqlite or memory)", name)
 	}
 }
 
