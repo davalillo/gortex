@@ -55,7 +55,7 @@ func openBackendWithUpgradeOption(name, path string, logger *zap.Logger, allowRe
 	}
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "memory", "mem", "in-memory":
-		memStore, memClose, memErr := openMemoryBackend(resolved, logger)
+		memStore, memClose, memErr := openMemoryBackend(resolved, logger, observers...)
 		if memErr != nil {
 			return nil, nil, memErr
 		}
