@@ -326,6 +326,12 @@ type DaemonConfig struct {
 	// LogMaxBackups is the number of rotated logs to retain (default 3,
 	// minimum 1). Smaller values warn and use the default.
 	LogMaxBackups *int `mapstructure:"log_max_backups" yaml:"log_max_backups,omitempty"`
+	// Backend selects the graph store backend the daemon opens at boot
+	// ("sqlite" — the default — or "memory", the Tier-3 memory-resident
+	// backend). Empty selects sqlite. The GORTEX_STORE environment
+	// variable overrides this, and a non-empty --backend flag overrides
+	// both (flag > env > config, resolved once at startup).
+	Backend string `mapstructure:"backend" yaml:"backend,omitempty"`
 }
 
 // GlobalMCPConfig is the `mcp:` block in ~/.gortex/config.yaml. It contains

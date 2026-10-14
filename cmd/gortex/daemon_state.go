@@ -130,7 +130,7 @@ func buildDaemonStateWithUpgradeCheckpoint(logger *zap.Logger, checkpoint func(s
 	}
 	sharedConfig := serverstack.SharedServerConfig{
 		Lifecycle:         serverstack.LifecycleDaemon,
-		Backend:           daemonBackend,
+		Backend:           resolveDaemonBackend(daemonBackend, os.Getenv("GORTEX_STORE"), gc),
 		BackendPath:       daemonBackendPath,
 		Config:            cfg,
 		Global:            gc,
