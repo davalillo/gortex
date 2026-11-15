@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -49,6 +50,12 @@ const contractRepairOrphanGrace = time.Second
 
 // contractRepairLanePoll is how often a repair asks again for a busy lane.
 const contractRepairLanePoll = 100 * time.Millisecond
+
+// contractRepairBusyBackoffMax caps, in periods, the delay before a repair
+// asks again for a lane its last passes found busy. The delay doubles with
+// each busy pass from one period, so a lane held for hours costs a bounded
+// rate of passes and log lines instead of one of each per period.
+const contractRepairBusyBackoffMax = 16
 
 // contractRepairEnvelopeAfter is how many forced reindexes a path gets
 // before the repair excludes it with a failure envelope.
@@ -104,12 +111,24 @@ type contractRepoRepair struct {
 	// repair first found with no open window, and when.
 	pendingKey   string
 	pendingSince time.Time
+	// Failed baseline reconstruction can advance the pending key itself, so
+	// its capped retry delay is independent of that key and the lane backoff.
+	headerBackoff time.Duration
+	headerRetryAt time.Time
+	// A refused accepted receipt requires baseline reconstruction even when
+	// the namespace header was already accepted before the policy changed.
+	rebuildBaseline bool
 	// scan asks for a pass over the namespace's unaccepted rows.
 	scan bool
 	// retry keeps incomplete startup repairs on the periodic watch. It is
 	// protected by the repair's mutex; attempts and pendingKey stay private
 	// to the repository's repair goroutine.
 	retry bool
+	// busyStreak counts the consecutive passes that found the lane busy;
+	// busyUntil is when the next pass may ask for it again. Both stay
+	// private to the repository's repair goroutine.
+	busyStreak int
+	busyUntil  time.Time
 }
 
 // NewContractStuckRepair starts the repair. Each repository it sees gets a
@@ -327,6 +346,9 @@ func (r *ContractStuckRepair) run(state *contractRepoRepair) {
 			return
 		case <-state.wake:
 		}
+		if !r.awaitBusyBackoff(state) {
+			return
+		}
 		if _, _, err := r.repoIndexer(state.repo); err != nil {
 			r.mu.Lock()
 			if r.repos[state.repo] == state {
@@ -339,9 +361,61 @@ func (r *ContractStuckRepair) run(state *contractRepoRepair) {
 	}
 }
 
+// awaitBusyBackoff waits until the repository's busy delay, if any, has
+// passed, or until a wake finds the lane free. The watcher re-signals a
+// repository every period while its suspects or stuck windows remain; each
+// such wake makes one unlogged try for the lane and ends the delay only if
+// the lane is free, so a lane released mid-delay is repaired within a period
+// while a lane that stays held costs no pass and no log line. It reports
+// false once the repair is closing.
+func (r *ContractStuckRepair) awaitBusyBackoff(state *contractRepoRepair) bool {
+	wait := time.Until(state.busyUntil)
+	if wait <= 0 {
+		return true
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-r.ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		case <-state.wake:
+			if release, ok := r.options.MultiIndexer.TryRepositoryMutationLanes([]string{state.repo}); ok {
+				release()
+				return true
+			}
+		}
+	}
+}
+
+// noteLaneBusy records a pass that found the lane busy for its period and
+// returns the delay before the next pass: one period after the first busy
+// pass, doubling after each further one, capped at
+// contractRepairBusyBackoffMax periods.
+func (r *ContractStuckRepair) noteLaneBusy(state *contractRepoRepair) time.Duration {
+	state.busyStreak++
+	limit := contractRepairBusyBackoffMax * r.period
+	delay := r.period
+	for i := 1; i < state.busyStreak && delay < limit; i++ {
+		delay *= 2
+	}
+	delay = min(delay, limit)
+	state.busyUntil = time.Now().Add(delay)
+	return delay
+}
+
+// noteLaneTaken ends a busy streak: the next pass asks at once.
+func (r *ContractStuckRepair) noteLaneTaken(state *contractRepoRepair) {
+	state.busyStreak = 0
+	state.busyUntil = time.Time{}
+}
+
 // pass takes the repository's lane when it is free, retrying every poll, and
-// repairs under it. A lane busy for a whole period is logged, and the next
-// pass goes on asking for it.
+// repairs under it. A lane busy for a whole period is logged and backs the
+// next pass off (noteLaneBusy); that pass is scheduled at once and waits out
+// the delay in run.
 func (r *ContractStuckRepair) pass(state *contractRepoRepair) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -360,10 +434,12 @@ func (r *ContractStuckRepair) pass(state *contractRepoRepair) {
 		release, ok := r.options.MultiIndexer.TryRepositoryMutationLanes([]string{state.repo})
 		if ok {
 			defer release()
+			r.noteLaneTaken(state)
 			break
 		}
 		if !time.Now().Before(deadline) {
-			r.options.Logger.Info("contract stuck repair", zap.String("repo", state.repo), zap.String("outcome", "busy"))
+			delay := r.noteLaneBusy(state)
+			r.options.Logger.Info("contract stuck repair", zap.String("repo", state.repo), zap.String("outcome", "busy"), zap.Int("busy_passes", state.busyStreak), zap.Duration("retry_in", delay))
 			signalContractRepair(state.wake)
 			return
 		}
@@ -384,7 +460,7 @@ func (r *ContractStuckRepair) pass(state *contractRepoRepair) {
 func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRepoRepair) {
 	defer func() {
 		r.mu.Lock()
-		state.retry = !r.closed && (len(state.attempts) > 0 || state.pendingKey != "")
+		state.retry = !r.closed && (len(state.attempts) > 0 || state.pendingKey != "" || state.rebuildBaseline)
 		r.mu.Unlock()
 	}()
 	repo := state.repo
@@ -416,7 +492,7 @@ func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRep
 		}
 	}
 	for path := range candidates {
-		if !stuck[path] && r.restartLeft(ctx, store, repo, path) {
+		if !stuck[path] && (r.restartLeft(ctx, store, repo, path) || r.absentRow(ctx, store, repo, path) || r.driftedRow(ctx, store, repo, path)) {
 			stuck[path] = true
 		}
 	}
@@ -429,6 +505,37 @@ func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRep
 	for path := range suspects {
 		if !stuck[path] && !detected[path] {
 			healed = append(healed, path)
+			row, _, err := store.ContractBoundaryReceiptContext(ctx, repo, "", path)
+			idx, _, indexErr := r.repoIndexer(repo)
+			if err == nil && indexErr == nil && row != nil && row.Accepted {
+				policy, _ := contractReceiptOverflowPolicy(row)
+				language, _ := idx.registry.DetectLanguage(path)
+				if filepath.Base(path) == "go.mod" {
+					language = "go"
+				}
+				if prior, known, _ := contractCorePriorReceipt(row, true); known && prior != nil {
+					policy, language = prior.Policy, prior.Language
+				}
+				if policy != "" {
+					// Use capture's configuration authority, not the core indexer's
+					// earlier settings: a config reload need not mutate any source.
+					cfg := r.options.Baseline.Config
+					mi := r.options.MultiIndexer
+					mi.mu.RLock()
+					if mi.configMgr != nil {
+						cfg = mi.configMgr.GetRepoConfig(repo).Index
+					}
+					mi.mu.RUnlock()
+					current := &Indexer{config: cfg, registry: idx.registry, logger: r.options.Logger, repoPrefix: repo}
+					opts := idx.extractionOptionsValue()
+					current.extractionOptions.Store(&opts)
+					_, policyErr := current.contractFollowupPolicyMode(language, policy)
+					current.Close()
+					if policyErr != nil {
+						state.rebuildBaseline = true
+					}
+				}
+			}
 		}
 	}
 	if len(healed) > 0 {
@@ -456,7 +563,7 @@ func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRep
 		err := r.reindexPaths(ctx, repo, reindex)
 		r.logRepair(repo, viewmetrics.ContractRepairStuckReceipt, reindex, err)
 		for _, path := range reindex {
-			if !r.inFlight(ctx, store, repo, path) {
+			if !r.unrepaired(ctx, store, repo, path) {
 				delete(state.attempts, path)
 				continue
 			}
@@ -473,7 +580,7 @@ func (r *ContractStuckRepair) repairHeld(ctx context.Context, state *contractRep
 		countContractRepair(viewmetrics.ContractRepairStuckEnvelope)
 		err := r.envelopePaths(ctx, repo, []string{path})
 		r.logRepair(repo, viewmetrics.ContractRepairStuckEnvelope, []string{path}, err)
-		if !r.inFlight(ctx, store, repo, path) {
+		if !r.unrepaired(ctx, store, repo, path) {
 			delete(state.attempts, path)
 		}
 	}
@@ -533,6 +640,70 @@ func (r *ContractStuckRepair) restartLeft(ctx context.Context, store *store_sqli
 		return false
 	}
 	return store.ContractReceiptWriteStates(repo, "", []string{path})[path].Seq == 0
+}
+
+// absentRow reports whether path, a census file a capture reported or an
+// earlier repair attempted, is still on disk with no primary row in a
+// namespace whose baseline is at the current receipt version: nothing admits
+// it, and no live mutation will write the row while the file does not move. A
+// baseline that skipped the file as moved, while its save never came, leaves
+// this behind. A row of another version, or a namespace without a current
+// baseline, is the baseline rebuild's to replace, not a forced reindex's. A
+// file gone from disk needs no row: its deletion, once indexed, takes it out
+// of the census.
+func (r *ContractStuckRepair) absentRow(ctx context.Context, store *store_sqlite.Store, repo, path string) bool {
+	row, known, err := store.ContractBoundaryReceiptForVersionContext(ctx, repo, "", path, contractBoundaryReceiptVersion)
+	if err != nil || row != nil || !known {
+		return false
+	}
+	_, root, err := r.repoIndexer(repo)
+	return err == nil && contractCensusFileOnDisk(root, repo, path)
+}
+
+// contractCensusFileOnDisk reports whether a repository's census path names
+// a regular file under root. A capture asks it before reporting an absent row
+// and the repair asks it before taking one, so a request never waits on a
+// repair that would decline the file.
+func contractCensusFileOnDisk(root, repo, path string) bool {
+	info, err := os.Stat(filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(path, repo+"/"))))
+	return err == nil && info.Mode().IsRegular()
+}
+
+// unrepaired reports whether a repair left path in flight or still without a
+// row, so its attempts keep counting toward the envelope.
+func (r *ContractStuckRepair) unrepaired(ctx context.Context, store *store_sqlite.Store, repo, path string) bool {
+	return r.inFlight(ctx, store, repo, path) || r.absentRow(ctx, store, repo, path) || r.driftedRow(ctx, store, repo, path)
+}
+
+// driftedRow reports whether path, a census file a capture reported or an
+// earlier repair attempted, has bytes on disk that, after the repository's
+// source transforms, no longer match its metadata row. Under the held lane no
+// save is in flight, so nothing will rewrite the row: a baseline rebuild
+// skips the file as moved and leaves its receipt as it stands, so a receipt
+// of an outdated policy is never replaced and the capture refuses it again.
+// The bytes are compared after the indexer's own source transforms, the
+// pipeline the forced reindex writes the row with, so a reindex always
+// clears what this reports. A file whose save is writing is left to it.
+func (r *ContractStuckRepair) driftedRow(ctx context.Context, store *store_sqlite.Store, repo, path string) bool {
+	if repo == "" || store.ContractReceiptWriteStates(repo, "", []string{path})[path].Writing {
+		return false
+	}
+	idx, root, err := r.repoIndexer(repo)
+	if err != nil || !contractCensusFileOnDisk(root, repo, path) {
+		return false
+	}
+	rows, err := store.FileMetasByPathsContext(ctx, repo, []string{path})
+	row, ok := rows[path]
+	if err != nil || !ok || row.ContentHash == "" {
+		return false
+	}
+	rel := strings.TrimPrefix(path, repo+"/")
+	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return false
+	}
+	src := idx.transforms.run(rel, raw)
+	return contentHashForSource(src) != row.ContentHash || len(src) != row.Size
 }
 
 // repoIndexer is the repository's live indexer and root.
@@ -629,8 +800,13 @@ func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractR
 	repo := state.repo
 	store := r.options.Store.AtGeneration(0)
 	current, found, err := store.ContractInputStateContext(ctx, repo, "")
-	if err != nil || !found || current.Accepted {
+	if err != nil {
+		return
+	}
+	if !found || (current.Accepted && !state.rebuildBaseline) {
 		state.pendingKey = ""
+		state.rebuildBaseline = false
+		state.headerBackoff, state.headerRetryAt = 0, time.Time{}
 		return
 	}
 	work, err := store.PendingContractWorkForScopeContext(ctx, repo, "")
@@ -653,18 +829,23 @@ func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractR
 			waited = true
 		}
 	}
-	if !waited {
+	if !waited || now.Before(state.headerRetryAt) {
 		return
 	}
 	countContractRepair(viewmetrics.ContractRepairPendingHeader)
 	options := r.options.Baseline
 	options.Context = ctx
+	options.rebuildBaseline = state.rebuildBaseline
 	err = reconcilePrimaryContractBaseline(ctx, options, repo)
 	r.logRepair(repo, viewmetrics.ContractRepairPendingHeader, nil, err)
 	if err != nil {
+		state.headerBackoff = min(max(r.period, 2*state.headerBackoff), contractRepairBusyBackoffMax*r.period)
+		state.headerRetryAt = time.Now().Add(state.headerBackoff)
 		return
 	}
 	state.pendingKey = ""
+	state.rebuildBaseline = false
+	state.headerBackoff, state.headerRetryAt = 0, time.Time{}
 	if hooks := r.options.MultiIndexer.contractCoreRuntime.Load(); hooks != nil && hooks.Published != nil {
 		hooks.Published(ctx, repo, "")
 	}

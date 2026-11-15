@@ -35,6 +35,7 @@ import (
 	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/crashpool"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -568,6 +569,19 @@ type Indexer struct {
 	// pass out. A fresh Indexer per daemon run starts it false, so it only ever
 	// reflects work this run performed.
 	fullReindexed atomic.Bool
+
+	// resumeUntrusted is raised with fullReindexed, and whenever a file's
+	// per-file ledger marker is written false after in-place enrichment
+	// (setReparsePendingEnrichments), and is consumed by the next whole-repo
+	// deferred pass. That pass must not resume a type pass from a point
+	// recorded before the re-parse or the in-place enrichment (it discards it
+	// at open; after a whole-repo re-parse the repo eviction already deleted
+	// the persisted row), but points it records itself are recorded over the
+	// current graph, so a later pass in this run may resume them.
+	// fullReindexed itself stays raised: it is also what forces the pass past
+	// a completion marker the re-parse invalidated, and a cut first pass
+	// writes no new marker.
+	resumeUntrusted atomic.Bool
 
 	// reparsedThisRun is the scoped analogue of fullReindexed: it is raised by a
 	// scoped incremental pass that re-parsed at least one stale file this run —
@@ -1458,7 +1472,26 @@ func (idx *Indexer) runDeferredEnrich() {
 	// the freshly-unstamped nodes, so a scoped force stays bounded to those files.
 	opts := semantic.EnrichOptions{
 		RepoState: map[string]semantic.RepoEnrichState{
-			idx.repoPrefix: {SHA: sha, Dirty: dirty, Force: idx.fullReindexed.Load() || idx.reparsedThisRun.Load()},
+			idx.repoPrefix: {
+				SHA: sha, Dirty: dirty,
+				Force: idx.fullReindexed.Load() || idx.reparsedThisRun.Load(),
+				// A scoped re-parse either stamps its file on the per-file
+				// ledger, which no earlier point covers, or re-enriches it
+				// in place and clears the marker, which raises the latch
+				// (setReparsePendingEnrichments): in-place enrichment does
+				// not restore the edges importers' type facts point into the
+				// file, and the ledger no longer names it. A whole-repo
+				// re-parse raises the latch too. Either way the latched pass
+				// starts from the first page. Consuming the latch here is safe
+				// only because every repo-scoped eviction a whole-repo
+				// re-parse goes through deletes the repo's enrichment_resume
+				// rows itself (store_sqlite file_batch_evict.go, in the
+				// eviction transaction; shadow_repo_evict.go, in a step that
+				// completes before the replacement rows are written): no
+				// point from before the re-parse survives for a later pass in
+				// this run to resume.
+				ReparsedFilesMarked: !idx.resumeUntrusted.Swap(false),
+			},
 		},
 		MinLanguageNodes: semantic.EnrichmentAdmissionFloor(),
 		ApplyGate:        idx.deferredApplyGate,
@@ -4950,6 +4983,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// edges — force the deferred pass past the completion-marker gate so
 		// they are restored even at an unchanged clean HEAD.
 		idx.fullReindexed.Store(true)
+		idx.resumeUntrusted.Store(true)
 	}
 	return result, nil
 }
@@ -5337,6 +5371,10 @@ func (idx *Indexer) indexFile(
 			n := sizeSkipNode(skippedFile{
 				relPath: relPath, lang: lang, size: int64(len(src)),
 			}, maxSize)
+			if err := idx.discardResumeBeforeSkipEviction(priorNodes); err != nil {
+				return err
+			}
+			stampSkipEpoch([]*graph.Node{n})
 			idx.applyRepoPrefix([]*graph.Node{n}, nil)
 			if journal := idx.contractCoreInputs; journal != nil {
 				if err := journal.prepare(journal.ctx, idx, graphPath, lang, src, nil, false); err != nil {
@@ -5361,6 +5399,10 @@ func (idx *Indexer) indexFile(
 			n := contentSkipNode(skippedFile{
 				relPath: relPath, lang: lang, size: int64(len(src)), reason: reason,
 			})
+			if err := idx.discardResumeBeforeSkipEviction(priorNodes); err != nil {
+				return err
+			}
+			stampSkipEpoch([]*graph.Node{n})
 			idx.applyRepoPrefix([]*graph.Node{n}, nil)
 			if journal := idx.contractCoreInputs; journal != nil {
 				if err := journal.prepare(journal.ctx, idx, graphPath, lang, src, nil, false); err != nil {
@@ -5423,7 +5465,14 @@ func (idx *Indexer) indexFile(
 		}
 		return err
 	}
-	if !skipped {
+	if skipped {
+		// A binary, minified or timed-out parse replaces the file's facts
+		// with a synthetic node, as the size and content skips above do.
+		if err := idx.discardResumeBeforeSkipEviction(priorNodes); err != nil {
+			return err
+		}
+		stampSkipEpoch(result.Nodes)
+	} else {
 		fallbackObservation.next(patchApply)
 	}
 	omitSecondarySourceScans := extractionDispositionFor(result).omitSecondarySourceScans()
@@ -5475,6 +5524,7 @@ func (idx *Indexer) indexFile(
 			return err
 		}
 	}
+	idx.retractUnchangedMtimeReceipts(map[string]fileReadVersion{mtimeKey: readVersion})
 	evictExisting(result)
 
 	// Coverage extractors (todos, licenses, ownership). A prepared watcher
@@ -5527,6 +5577,12 @@ func (idx *Indexer) indexFile(
 	// the node.
 	idx.replaceContentSections(graphPath, result.Nodes, false)
 
+	// The paths below that write the ledger marker find it already set
+	// when enrichment does not run in place.
+	ledgerStamped := !skipped && (resolve || deferredResolverCatchup) && idx.reparseLedgerApplies(result)
+	if ledgerStamped {
+		stampReparseLedger(result.Nodes)
+	}
 	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
 	idx.persistFileMeta(relPath, src, result)
 	idx.persistConstValues(result)
@@ -5683,9 +5739,12 @@ func (idx *Indexer) indexFile(
 			// is diagnosable rather than silently dropped. Cleared when
 			// enrichment did re-run for the file.
 			pendingReparseEnrichment := providersPresent && !omitSecondarySourceScans && !reEnriched
-			if markerBatch == nil {
+			switch {
+			case pendingReparseEnrichment && ledgerStamped:
+				// Stamped in the fact write above.
+			case markerBatch == nil:
 				idx.setReparsePendingEnrichment(graphPath, pendingReparseEnrichment)
-			} else if markerBatch.add(graphPath, pendingReparseEnrichment) {
+			case markerBatch.add(graphPath, pendingReparseEnrichment):
 				idx.flushReparsePendingEnrichment(markerBatch)
 			}
 		}
@@ -5699,8 +5758,8 @@ func (idx *Indexer) indexFile(
 			result:    result,
 			abSnap:    abSnap,
 		}}))
-		providersPresent := idx.semanticMgr != nil && idx.semanticMgr.Enabled() && idx.semanticMgr.HasProviders()
-		if markerBatch.add(graphPath, providersPresent && !omitSecondarySourceScans) {
+		// Stamped in the fact write above when the file has a type tier.
+		if !ledgerStamped && markerBatch.add(graphPath, false) {
 			idx.flushReparsePendingEnrichment(markerBatch)
 		}
 		// A global-using change re-prices unit-wide dependents even on
@@ -6012,8 +6071,13 @@ func (idx *Indexer) reresolveFileScopedRaw(filePath string) error {
 	if len(idx.graph.GetFileNodes(graphPath)) == 0 {
 		return nil // file gone / evicted; nothing to re-resolve
 	}
-	idx.resolver.ResolveFileAndIncoming(graphPath)
 	providersPresent := idx.semanticMgr != nil && idx.semanticMgr.Enabled() && idx.semanticMgr.HasProviders()
+	if providersPresent {
+		// On the ledger before the re-resolve rewrites any edge, as a
+		// re-parse's fact write puts it there.
+		idx.setReparsePendingEnrichment(graphPath, true)
+	}
+	idx.resolver.ResolveFileAndIncoming(graphPath)
 	watchEnrichment := providersPresent && idx.semanticMgr.EnrichesOnWatch()
 	reEnriched := false
 	if watchEnrichment {
@@ -6026,7 +6090,10 @@ func (idx *Indexer) reresolveFileScopedRaw(filePath string) error {
 	}
 	// Keep the find_usages staleness marker consistent with the enrichment
 	// that actually ran during this forced re-resolve (mirrors indexFile).
-	idx.setReparsePendingEnrichment(graphPath, providersPresent && !reEnriched)
+	// A pending marker was written above.
+	if !providersPresent || reEnriched {
+		idx.setReparsePendingEnrichment(graphPath, false)
+	}
 	return nil
 }
 
@@ -7109,9 +7176,10 @@ type incrementalPathMode struct {
 	// publication carries only a canonical point attempt's local collector.
 	// Existing batch/reconcile/direct callers leave it nil. No live receipt or
 	// mutable Indexer tracing state is installed by this per-call observation.
-	publication *PublicationStamps
-	readRepair  *ReadRepairObservation
-	onRelations func() // resolver and file publication complete, before derived work
+	publication   *PublicationStamps
+	readRepair    *ReadRepairObservation
+	relationsRead *relationsReadFrontier // optional point-only validated read coverage
+	onRelations   func()                 // resolver and file publication complete, before derived work
 }
 
 // indexedFilesAbsentFromDisk returns the repo-relative keys of files the graph
@@ -7646,10 +7714,12 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	} else if mode.surfaceFirstVersionChange && len(failedFiles) > 0 {
 		result.mutationErr = idx.fileIndexFailureError(failedFiles[0])
 	}
-	// A clean version-driven restage re-stamps the stored extractor
-	// versions; a failed file keeps the old row so the next full pass
-	// retries the language.
-	if len(extractorStaleLangs) > 0 && len(failedFiles) == 0 {
+	// Persisted file failures are their own retry inventory, so they need not
+	// restage successful files of the same language forever. Discovery failures
+	// can hide an entire subtree, and torn passes cannot attest a completed
+	// restage. Keep the language-wide fence for either, or for an unsafe ledger.
+	if len(extractorStaleLangs) > 0 && len(discoveryFailed) == 0 && result.mutationErr == nil &&
+		idx.failedFilesSafelyRetryable(failedFiles) {
 		idx.reconcileRepoIndexState(context.Background(), absRoot)
 	}
 	idx.warnIfEdgeSanityViolated(result)
@@ -7683,12 +7753,17 @@ func relPathInScope(relPath string, scope map[string]bool) bool {
 	if scope[relPath] {
 		return true
 	}
-	for s := range scope {
-		if s == "." {
-			return true
-		}
-		if strings.HasPrefix(relPath, s+"/") {
-			return true
+	if _, exists := scope["."]; exists {
+		return true
+	}
+	// Directory membership historically depends on key presence, including
+	// false-valued and empty keys. Probe each slash boundary without normalizing
+	// the path: trailing/leading/repeated slashes are significant to callers.
+	for i := 0; i < len(relPath); i++ {
+		if relPath[i] == '/' {
+			if _, exists := scope[relPath[:i]]; exists {
+				return true
+			}
 		}
 	}
 	return false
@@ -8122,6 +8197,11 @@ func (idx *Indexer) routerPrefixScanFiles(reg *contracts.Registry) []string {
 // bytes they see come from the same place the parse pipeline read: the
 // installed content source when there is one, and the working tree otherwise.
 func (idx *Indexer) contractFileSrc(filePath string) []byte {
+	// A node with no file has no source in either mode. Answer that here so
+	// an analysis-only read never asks the census about an empty path.
+	if filePath == "" {
+		return nil
+	}
 	if idx.contractAnalysisOnly {
 		data, _ := idx.readAcceptedContractSource(filePath)
 		return data
@@ -8198,6 +8278,7 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 		registrationLine   int
 		trail              string
 		fallback           string
+		handlerClass       string
 		repoHint           string
 		// srcDir is the directory of the contract's registration site
 		// (the file with the HandleFunc call). Used by lookupHandler
@@ -8209,12 +8290,15 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 		srcDir string
 	}
 	var todo []pending
+	classResolvers := make(map[string]func(string, int) string)
+	qualifiedClasses := false
 	for _, c := range reg.All() {
 		if c.Role != contracts.RoleProvider || c.Type != contracts.ContractHTTP {
 			continue
 		}
 		trail, _ := c.Meta["handler_trail"].(string)
 		fallback, _ := c.Meta["handler_ident"].(string)
+		handlerClass, _ := c.Meta["handler_class"].(string)
 		if trail == "" && fallback == "" {
 			continue
 		}
@@ -8222,6 +8306,22 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 		// initial file-scoped pass worked.
 		if src, _ := c.Meta["schema_source"].(string); src == "extracted" || src == "partial" {
 			continue
+		}
+		if !strings.HasSuffix(c.FilePath, ".php") {
+			// Class-scoped selection relies on PHP namespace identity; other
+			// frameworks keep the name-based lookup.
+			handlerClass = ""
+		}
+		if handlerClass != "" {
+			resolve, seen := classResolvers[c.FilePath]
+			if !seen {
+				resolve = languages.PHPClassNameResolver(idx.contractFileSrc(c.FilePath))
+				classResolvers[c.FilePath] = resolve
+			}
+			if resolve != nil {
+				handlerClass = resolve(handlerClass, c.Line)
+			}
+			qualifiedClasses = qualifiedClasses || strings.Contains(handlerClass, `\`)
 		}
 		// srcDir goes through path.Dir, not filepath.Dir: c.FilePath is a
 		// graph path, slash-separated on every platform, and filepath.Dir
@@ -8234,6 +8334,7 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 			registrationLine:   c.Line,
 			trail:              trail,
 			fallback:           fallback,
+			handlerClass:       handlerClass,
 			repoHint:           c.RepoPrefix,
 			srcDir:             path.Dir(c.FilePath),
 		})
@@ -8283,6 +8384,9 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 		if len(candidates) == 0 && p.fallback != "" {
 			candidates = []string{p.fallback}
 		}
+		if p.handlerClass != "" {
+			candidates = append(candidates, p.handlerClass[strings.LastIndex(p.handlerClass, `\`)+1:])
+		}
 		for _, ident := range candidates {
 			name := handlerLookupName(ident)
 			if name == "" {
@@ -8307,6 +8411,32 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 		// generic point-lookup door.
 		handlerCandidates = make(map[string][]*graph.Node)
 	}
+	if projectedHandlers && qualifiedClasses {
+		// Namespace identity is absent from declaration projections. Use the
+		// single hydration batch before selection, including potential handlers,
+		// so FQN selection and later enrichment see the same scratch-first rows.
+		var ids []string
+		for _, nodes := range handlerCandidates {
+			for _, n := range nodes {
+				ids = append(ids, n.ID)
+			}
+		}
+		full := idx.graph.GetNodesByIDs(ids)
+		for _, nodes := range handlerCandidates {
+			for i, n := range nodes {
+				// A stub with no file keeps its declaration: selection still
+				// sees it, and the handler loop below skips it unenriched.
+				if n.FilePath == "" {
+					continue
+				}
+				if nodes[i] = contractHydrateHandler(n, full[n.ID]); nodes[i] == nil {
+					idx.rememberContractInputError(graph.ErrContractProjectionStale)
+					return
+				}
+			}
+		}
+		projectedHandlers = false
+	}
 
 	type resolvedPending struct {
 		pending pending
@@ -8317,15 +8447,17 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 	seenHandlerPaths := make(map[string]struct{})
 	for _, p := range todo {
 		handler := idx.resolveInnermostHandlerFromCandidates(
-			p.trail, p.fallback, p.repoHint, p.srcDir, handlerCandidates,
+			p.trail, p.fallback, p.repoHint, p.srcDir, p.handlerClass, handlerCandidates,
 		)
-		if handler == nil {
+		// A handler with no file, such as a stdlib or dependency stub, has no
+		// body to enrich from: the contract keeps its registration. So does a
+		// handler in another repository, which the name lookup falls back to
+		// when the route's own repository declares nothing by that name: a
+		// contract's owner must be in its own repository's namespace.
+		if handler == nil || handler.FilePath == "" || handler.RepoPrefix != p.repoHint {
 			continue
 		}
 		resolvedTodo = append(resolvedTodo, resolvedPending{pending: p, handler: handler})
-		if handler.FilePath == "" {
-			continue
-		}
 		if _, seen := seenHandlerPaths[handler.FilePath]; seen {
 			continue
 		}
@@ -8458,21 +8590,68 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 }
 
 func (idx *Indexer) resolveInnermostHandlerFromCandidates(
-	trail, fallback, repoHint, srcDir string,
+	trail, fallback, repoHint, srcDir, handlerClass string,
 	byName map[string][]*graph.Node,
 ) *graph.Node {
+	var owner *graph.Node
+	if handlerClass != "" {
+		short := handlerClass[strings.LastIndex(handlerClass, `\`)+1:]
+		classes := byName[short]
+		if byName == nil {
+			classes = idx.graph.FindNodesByName(short)
+		}
+		count := 0
+		for _, n := range classes {
+			if n != nil && n.Kind == graph.KindType {
+				if short != handlerClass {
+					ns, _ := n.Meta["scope_ns"].(string)
+					if strings.Trim(ns+`\`+n.Name, `\`) != strings.TrimPrefix(handlerClass, `\`) {
+						continue
+					}
+				}
+				owner = n
+				count++
+				if count > 1 {
+					// A namesake may inherit the action, so matching only
+					// the declaring method's short class name is unsafe.
+					return nil
+				}
+			}
+		}
+		if count == 0 {
+			// An unknown controller gives no evidence for a name-only
+			// fallback; an unrelated method may share the action name.
+			return nil
+		}
+	}
 	candidates := contracts.HandlerCandidatesInTrail(trail)
 	if len(candidates) == 0 && fallback != "" {
 		candidates = []string{fallback}
 	}
 	var best *graph.Node
 	for _, ident := range candidates {
-		var n *graph.Node
-		if byName == nil {
-			n = idx.lookupHandler(ident, repoHint, srcDir)
-		} else {
-			n = lookupHandlerFromCandidates(ident, repoHint, srcDir, byName)
+		name := handlerLookupName(ident)
+		if name == "" {
+			continue
 		}
+		nodes := byName[name]
+		if byName == nil {
+			nodes = idx.graph.FindNodesByName(name)
+		}
+		if owner != nil {
+			var owned []*graph.Node
+			for _, n := range nodes {
+				if n != nil && n.Kind == graph.KindMethod && n.ID == owner.ID+"."+name {
+					owned = append(owned, n)
+				}
+			}
+			// A controller may inherit the action from a base class. Keep
+			// the original name-only fallback when its own method is absent.
+			if len(owned) > 0 {
+				nodes = owned
+			}
+		}
+		n := pickHandlerCandidate(nodes, repoHint, srcDir)
 		if n != nil {
 			best = n
 		}

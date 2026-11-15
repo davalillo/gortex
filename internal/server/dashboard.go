@@ -177,7 +177,10 @@ func splitOwner(prefix string) (owner, name string) {
 }
 
 func reposFromGraph(g graph.Store) []repoEntry {
-	stats := g.RepoStats()
+	return repoEntries(g.RepoStats())
+}
+
+func repoEntries(stats map[string]graph.GraphStats) []repoEntry {
 	out := make([]repoEntry, 0, len(stats))
 	for prefix, s := range stats {
 		owner, name := splitOwner(prefix)
@@ -203,8 +206,12 @@ func reposFromGraph(g graph.Store) []repoEntry {
 func (h *Handler) handleRepos(w http.ResponseWriter, r *http.Request) {
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
-	repos := reposFromGraph(h.graph)
-	payload := map[string]any{"repos": repos}
+	repos, age, err := h.repoSnapshot.get(r.Context(), h.graph, read.pin)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	payload := map[string]any{"repos": repos, "snapshot_age_ms": age.Milliseconds()}
 	if rider := read.close(); rider != nil {
 		payload["view"] = rider
 	}
@@ -677,7 +684,8 @@ func (h *Handler) handleContracts(w http.ResponseWriter, r *http.Request) {
 		Confidence float64        `json:"confidence"`
 	}
 	type wrap struct {
-		ByRepo map[string]struct {
+		ContractAnalysis json.RawMessage `json:"contract_analysis"`
+		ByRepo           map[string]struct {
 			Contracts map[string][]rawContract `json:"contracts"`
 			Total     int                      `json:"total"`
 		} `json:"by_repo"`
@@ -755,7 +763,11 @@ func (h *Handler) handleContracts(w http.ResponseWriter, r *http.Request) {
 		}
 		return out[i].Name < out[j].Name
 	})
-	WriteJSON(w, http.StatusOK, map[string]any{"contracts": out})
+	payload := map[string]any{"contracts": out}
+	if len(w0.ContractAnalysis) > 0 {
+		payload["contract_analysis"] = w0.ContractAnalysis
+	}
+	WriteJSON(w, http.StatusOK, payload)
 }
 
 // --- /v1/contracts/validate ---

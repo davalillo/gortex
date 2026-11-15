@@ -1757,15 +1757,6 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 	sess := s.sessionFor(ctx)
 	afterFreshSymbolAcceptance(ctx, func() { sess.recordSymbol(id) })
 
-	// Enrichment can spawn a language server and persist a generation before
-	// serialization. Keep that shape out of after-leaf replay; staging the
-	// session credit does not make those producer effects replay-safe.
-	if s.semanticMgr != nil && s.graph != nil && !nodeHasSemanticType(node) {
-		if state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt); state != nil {
-			state.replayUnsafe = true
-		}
-	}
-
 	// On-demand LSP: when the synchronous LSP sweep is off (the default), fault
 	// in this symbol's precise type now — one hover on the lazy-spawned server,
 	// cached in the graph. No-op when it already has a type or no server serves
@@ -2832,6 +2823,9 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 		ctx = markRequestStoreBusy(ctx, fp)
 		sg = requestLocalFileSummary(ctx, fp, gcxOnly)
 	} else if storeErr != nil {
+		if errors.Is(storeErr, graph.ErrContractProjectionStale) && s.metadataReadRetryScope(req) && retryAfterCheckedProjectionChange(ctx) {
+			return nil, errProjectedSourceMoved
+		}
 		return mcp.NewToolResultError("get_file_summary: " + storeErr.Error()), nil
 	}
 	if len(sg.Nodes) == 0 && !storeBusy {
@@ -2924,7 +2918,7 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 		s.recordFileBaselineSavings(ctx, "get_file_summary", fp, summaryLang, string(payload))
 	}
 	if s.isTOON(ctx, req) {
-		return returnTOON(result)
+		return returnTOON(applyFieldsFilter(result, parseFields(req.GetString("fields", ""))))
 	}
 	return s.respondJSONOrTOON(ctx, req, result)
 }
@@ -3034,6 +3028,9 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 	var bindErr error
 	ctx, bindErr = s.bindPendingRelationReads(ctx)
 	if bindErr != nil {
+		if errors.Is(bindErr, errProjectedSourceMoved) {
+			return nil, bindErr
+		}
 		return mcp.NewToolResultError(bindErr.Error()), nil
 	}
 	target, err := req.RequireString("id")

@@ -160,6 +160,7 @@ type CheckoutLifecycle struct {
 	mutationRefusals     map[string]*checkoutMutationRefusalSlot
 	mutationRefusalEpoch uint64
 	contractCoreRuntime  atomic.Pointer[ContractCoreRuntimeHooks]
+	contractAnalysis     atomic.Pointer[ContractAnalysisCoordinator]
 	// routePrewarm is the prewarmer every coordinator calls before a route
 	// flip (SetRoutePrewarmer).
 	routePrewarm routePrewarmerSlot
@@ -2754,23 +2755,24 @@ func (l *CheckoutLifecycle) buildCoordinator(
 	}
 	builder = l.installContractCoreBuilder(builder)
 	coordinator, err := NewCheckoutCoordinator(CheckoutCoordinatorConfig{
-		GitWork:        &l.gitWork,
-		PrewarmRoute:   l.routePrewarm.call,
-		CheckoutID:     checkout.CheckoutID,
-		CheckoutRoot:   checkout.RootPath,
-		FamilyID:       checkout.FamilyID,
-		HeadCommit:     checkout.HeadCommit,
-		HeadTree:       checkout.HeadTree,
-		RepoPrefix:     primary.RepoPrefix,
-		WorkspaceID:    idx.WorkspaceID(),
-		ProjectID:      idx.ProjectID(),
-		Store:          l.store,
-		Builder:        builder,
-		Leases:         l.leases,
-		Config:         index,
-		ConfigSections: dedicatedBaseConfigSections(repoCfg),
-		Logger:         l.logger,
-		Gate:           l.buildGate(),
+		GitWork:          &l.gitWork,
+		PrewarmRoute:     l.routePrewarm.call,
+		CheckoutID:       checkout.CheckoutID,
+		CheckoutRoot:     checkout.RootPath,
+		FamilyID:         checkout.FamilyID,
+		HeadCommit:       checkout.HeadCommit,
+		HeadTree:         checkout.HeadTree,
+		RepoPrefix:       primary.RepoPrefix,
+		WorkspaceID:      idx.WorkspaceID(),
+		ProjectID:        idx.ProjectID(),
+		Store:            l.store,
+		Builder:          builder,
+		Leases:           l.leases,
+		Config:           index,
+		ConfigSections:   dedicatedBaseConfigSections(repoCfg),
+		Logger:           l.logger,
+		Gate:             l.buildGate(),
+		ContractAnalysis: l.contractAnalysis.Load(),
 		// The on-demand half of the committed-base consumer gate. This
 		// coordinator IS a consumer — it is built for a ready automatic
 		// checkout, which is what dedicatedBaseConsumers counts — so the
@@ -3569,6 +3571,12 @@ func (l *CheckoutLifecycle) liveCoordinators(familyID string) int {
 // refused while the route still names them and collectable the moment the
 // teardown removes it.
 func (l *CheckoutLifecycle) sweepRetirements(ctx context.Context) int {
+	// The sweep holds retirementSweepMu, which every queued caller and the
+	// deferred worker's bursts wait for. With that worker running, a
+	// generation over the WAL mark stops and stays owed to its bursts.
+	if l.deferredSeedRetirementsEnabled() {
+		ctx = store_sqlite.WithRetirementWALYield(ctx)
+	}
 	l.retirementSweepWaiting.Add(1)
 	l.retirementSweepMu.Lock()
 	l.retirementSweepWaiting.Add(-1)
