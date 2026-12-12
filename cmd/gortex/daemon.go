@@ -178,7 +178,7 @@ func init() {
 	// the variable anywhere else extends that single-reader contract and
 	// must re-audit the empty-default handling first.
 	daemonStartCmd.Flags().StringVar(&daemonBackend, "backend", "",
-		"storage backend: sqlite (pure-Go embedded SQL, persists to --backend-path so warm restarts skip re-indexing) or memory (Tier-3 memory-resident store, journaled + snapshotted). Empty selects sqlite; $GORTEX_STORE overrides the daemon.backend config value and a non-empty --backend flag overrides both")
+		"storage backend: sqlite (pure-Go embedded SQL, persists to --backend-path so warm restarts skip re-indexing) or memory (Tier-3 memory-resident store, journaled + snapshotted). Empty selects sqlite; $GORTEX_STORE overrides the daemon.backend config value and a non-empty --backend flag overrides both. The memory backend cannot run contract analysis, which needs the sqlite store: set $GORTEX_ASYNC_CONTRACTS=0 to accept that")
 	daemonStartCmd.Flags().StringVar(&daemonBackendPath, "backend-path", "",
 		"path to the store file (its parent directory is created if absent). Defaults to ~/.gortex/store/store.sqlite")
 	daemonStartCmd.Flags().Uint64Var(&daemonBackendBufferPoolMBIgnored, "backend-buffer-pool-mb", 0,
@@ -242,6 +242,44 @@ func resolveDaemonBackend(flag, env string, gc *config.GlobalConfig) string {
 	return "sqlite"
 }
 
+// contractAnalysisDisabled reports the daemon's contract-analysis opt-out.
+// installDaemonContractAnalysis reads the same variable; the preflight below
+// has to agree with it or it would refuse a combination that would have run.
+func contractAnalysisDisabled() bool {
+	return os.Getenv("GORTEX_ASYNC_CONTRACTS") == "0"
+}
+
+// isSQLiteBackendName reports whether a resolved backend name selects the
+// sqlite store. Empty means sqlite, as it does in OpenBackend and checkBackend.
+func isSQLiteBackendName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "sqlite", "sqlite3":
+		return true
+	}
+	return false
+}
+
+// validateDaemonBackend refuses a backend the daemon cannot serve end to end.
+//
+// The memory backend carries the graph, the journal, the snapshot and the FTS
+// sidecar on its own, but contract analysis — installed by default — indexes
+// through a *store_sqlite.Store and refuses anything else. Left to that guard,
+// a memory-backed daemon acquires the store lock, indexes every tracked repo
+// and only then fails, so the operator reads "contract analysis: SQLite store
+// required" minutes after starting. Refuse up front instead, and name both
+// ways out. GORTEX_ASYNC_CONTRACTS=0 is the existing opt-out, so a memory
+// backend with it set is a supported combination rather than a silent
+// downgrade.
+func validateDaemonBackend(gc *config.GlobalConfig) error {
+	backend := resolveDaemonBackend(daemonBackend, os.Getenv("GORTEX_STORE"), gc)
+	if isSQLiteBackendName(backend) || contractAnalysisDisabled() {
+		return nil
+	}
+	return fmt.Errorf("the %q backend cannot run contract analysis, which requires the sqlite store: "+
+		"use --backend sqlite (or daemon.backend: sqlite / $GORTEX_STORE=sqlite), "+
+		"or set GORTEX_ASYNC_CONTRACTS=0 to run %q without contract analysis", backend, backend)
+}
+
 // runDaemonStart starts the daemon in foreground (default) or detached
 // (when --detach is passed). Detach does a self-exec: re-runs this binary
 // with GORTEX_DAEMON_CHILD=1 set, which the inner exec picks up and runs
@@ -287,6 +325,12 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	}
 	recordForegroundDaemonInvocation(cmd)
 	gc, configErr := config.LoadGlobal()
+	// Refuse an unusable backend/contract-analysis combination before the
+	// logger, the store lock and the warmup: the failure it prevents lands
+	// after a full index of every tracked repo.
+	if backendErr := validateDaemonBackend(gc); backendErr != nil {
+		return backendErr
+	}
 	var logPolicy config.DaemonConfig
 	if gc != nil {
 		logPolicy = gc.Daemon

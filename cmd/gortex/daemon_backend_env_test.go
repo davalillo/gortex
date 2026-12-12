@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/config"
@@ -83,6 +84,56 @@ func TestResolveDaemonBackendPrecedence(t *testing.T) {
 			if got != tt.want {
 				t.Fatalf("resolveDaemonBackend(%q, %q, %+v) = %q, want %q",
 					tt.flag, tt.env, tt.gc, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestValidateDaemonBackendRefusesMemoryWithContractAnalysis pins the
+// preflight that keeps a memory-backed daemon from indexing every tracked
+// repo and only then failing on contract analysis's sqlite requirement. The
+// memory backend is supported only alongside the existing
+// GORTEX_ASYNC_CONTRACTS=0 opt-out, and the refusal has to name the backend,
+// the sqlite alternative and that opt-out.
+func TestValidateDaemonBackendRefusesMemoryWithContractAnalysis(t *testing.T) {
+	tests := []struct {
+		name    string
+		flag    string
+		store   string
+		async   string
+		gc      *config.GlobalConfig
+		wantErr bool
+	}{
+		{name: "default sqlite", wantErr: false},
+		{name: "explicit sqlite flag", flag: "sqlite", wantErr: false},
+		{name: "sqlite via env", store: "sqlite", wantErr: false},
+		{name: "memory via flag without opt-out", flag: "memory", wantErr: true},
+		{name: "memory via env without opt-out", store: "memory", wantErr: true},
+		{name: "memory alias via config", gc: &config.GlobalConfig{Daemon: config.DaemonConfig{Backend: "in-memory"}}, wantErr: true},
+		{name: "memory via flag with opt-out", flag: "memory", async: "0", wantErr: false},
+		{name: "memory via env with opt-out", store: "memory", async: "0", wantErr: false},
+		{name: "opt-out only accepts 0", flag: "memory", async: "false", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GORTEX_STORE", tc.store)
+			t.Setenv("GORTEX_ASYNC_CONTRACTS", tc.async)
+			defer func(prev string) { daemonBackend = prev }(daemonBackend)
+			daemonBackend = tc.flag
+			err := validateDaemonBackend(tc.gc)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("validateDaemonBackend = nil, want a refusal")
+				}
+				for _, want := range []string{"memory", "sqlite", "GORTEX_ASYNC_CONTRACTS=0"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("refusal %q does not name %q", err, want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateDaemonBackend = %v, want nil", err)
 			}
 		})
 	}
