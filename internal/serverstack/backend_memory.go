@@ -267,27 +267,40 @@ func snapshotMemoryStore(store *graph.MemoryStore, snapshotPath string) error {
 		bl.BeginBulkLoad()
 	}
 	snap.AddBatch(store.AllNodes(), store.AllEdges())
+	// Persist the file-mtime sidecar INSIDE the bulk window (issue
+	// davalillo/gortex#26). The sqlite snapshot file already carries the
+	// file_mtimes table — the bulk loader just never writes it.
+	// ReplaceFileMtimes is the right primitive: the memory map IS the
+	// authoritative set, and its per-prefix replace prunes rows for files
+	// that no longer exist. Empty input is a no-op inside the replacer, so
+	// a repo with no rows cannot wipe anything.
+	//
+	// It must run before FlushBulk, not after. The bulk seal checkpoints the
+	// WAL into the main file and marks the checkpoint done, so a later close
+	// skips its own checkpoint ("close checkpoint skipped policy=skip") and
+	// leaves those rows in <tmp>-wal. The publish step renames only the main
+	// file, so an after-flush sidecar write is silently dropped on reopen —
+	// measured: nodes survived, every mtime row did not. Inside the window
+	// the write rides the same connection the seal checkpoints.
+	replacer, hasReplace := snap.(graph.FileMtimeReplacer)
+	var mtimeErr error
+	if hasReplace {
+		for _, prefix := range store.FileMtimePrefixes() {
+			if err := replacer.ReplaceFileMtimes(prefix, store.LoadFileMtimes(prefix)); err != nil {
+				mtimeErr = fmt.Errorf("memory backend: snapshot mtimes for %q: %w", prefix, err)
+				break
+			}
+		}
+	}
 	if hasBulk {
 		if err := bl.FlushBulk(); err != nil {
 			closeSnap()
 			return fmt.Errorf("memory backend: snapshot bulk flush: %w", err)
 		}
 	}
-	// Persist the file-mtime sidecar (issue davalillo/gortex#26). The
-	// sqlite snapshot file already carries the file_mtimes table — the
-	// bulk loader just never writes it. ReplaceFileMtimes is the right
-	// primitive: the memory map IS the authoritative set, and its
-	// per-prefix replace prunes rows for files that no longer exist.
-	// Empty input is a no-op inside the replacer, so a repo with no rows
-	// cannot wipe anything.
-	replacer, hasReplace := snap.(graph.FileMtimeReplacer)
-	if hasReplace {
-		for _, prefix := range store.FileMtimePrefixes() {
-			if err := replacer.ReplaceFileMtimes(prefix, store.LoadFileMtimes(prefix)); err != nil {
-				closeSnap()
-				return fmt.Errorf("memory backend: snapshot mtimes for %q: %w", prefix, err)
-			}
-		}
+	if mtimeErr != nil {
+		closeSnap()
+		return mtimeErr
 	}
 	closeSnap()
 	if err := os.Rename(tmp, snapshotPath); err != nil {
