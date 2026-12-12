@@ -119,4 +119,3 @@ func (m *MemoryStore) DeleteFileMtimes(repoPrefix string, paths []string) error 
 	}
 	return nil
 }
-

@@ -280,4 +280,3 @@ func TestMemoryStoreResetJournal(t *testing.T) {
 		t.Errorf("replayed ops after reset: want 0, got %d", ops)
 	}
 }
-

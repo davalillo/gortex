@@ -27,14 +27,14 @@ func newMemoryStoreWithFTSEngine(t *testing.T) *graph.MemoryStore {
 
 func ftsTestNode(id, name, file, repo string) *graph.Node {
 	return &graph.Node{
-		ID:        id,
-		Kind:      graph.KindFunction,
-		Name:      name,
-		FilePath:  file,
+		ID:         id,
+		Kind:       graph.KindFunction,
+		Name:       name,
+		FilePath:   file,
 		RepoPrefix: repo,
-		StartLine: 1,
-		EndLine:   10,
-		Language:  "go",
+		StartLine:  1,
+		EndLine:    10,
+		Language:   "go",
 	}
 }
 
